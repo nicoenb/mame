@@ -1,0 +1,202 @@
+name: Build MAME Cores (Trimui Smart Pro S - ARM64)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-sync:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.sync.outputs.updated }}
+    steps:
+      - name: Haal huidige fork op
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Synchroniseer met officiële libretro/mame
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@https://github.com"
+          UPSTREAM_URL=$(printf "https://%s/%s" "github.com" "libretro/mame.git")
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream master
+
+          LOCAL_HASH=$(git rev-parse HEAD)
+          UPSTREAM_HASH=$(git rev-parse upstream/master)
+
+          if [ "$LOCAL_HASH" != "$UPSTREAM_HASH" ] || [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            cp .github/workflows/build-mame.yml /tmp/build-mame.yml
+            git reset --hard upstream/master
+            rm -rf .github/workflows/*
+            mkdir -p .github/workflows
+            cp /tmp/build-mame.yml .github/workflows/build-mame.yml
+            git add .github/workflows
+            git commit -m "Sync met upstream libretro/mame (Trimui ARM64 builds)"
+            git push origin HEAD:master --force
+            echo "updated=true" >> $GITHUB_OUTPUT
+          else
+            echo "updated=false" >> $GITHUB_OUTPUT
+          fi
+
+  build-all-in:
+    needs: check-and-sync
+    if: needs.check-and-sync.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installeer build-dependencies en ccache
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            build-essential ccache git python3 zip
+
+      - name: Installeer Zig (GLIBC 2.28)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Haal broncode op
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Herstel ccache (All-in)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: mame-allin-arm64-${{ github.sha }}
+          restore-keys: |
+            mame-allin-arm64-
+
+      - name: Maak compiler wrappers
+        run: |
+          ccache -M 5G
+          ccache -z
+          mkdir -p ~/bin
+          printf '#!/bin/sh\nexec ccache zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 "$@"\n' > ~/bin/aarch64-cc
+          printf '#!/bin/sh\nexec ccache zig c++ -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 "$@"\n' > ~/bin/aarch64-cxx
+          printf '#!/bin/sh\nexec zig ar "$@"\n' > ~/bin/aarch64-ar
+          chmod +x ~/bin/aarch64-cc ~/bin/aarch64-cxx ~/bin/aarch64-ar
+          echo "$HOME/bin" >> $GITHUB_PATH
+
+      - name: Maak schijfruimte vrij
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Compileer All-in MAME core
+        run: |
+          unset ANDROID_NDK_HOME ANDROID_HOME ANDROID_SDK_ROOT
+          make -f Makefile.libretro \
+            platform=unix \
+            LIBRETRO_CPU=arm64 \
+            PTR64=1 \
+            CROSS_BUILD=1 \
+            PYTHON_EXECUTABLE=python3 \
+            OVERRIDE_CC=aarch64-cc \
+            OVERRIDE_CXX=aarch64-cxx \
+            OVERRIDE_LD=aarch64-cxx \
+            AR=aarch64-ar \
+            GCC_VERSION=13.0.0 \
+            -j$(nproc)
+          zip -j mame_libretro_trimui.zip mame_libretro.so
+
+      - name: Upload All-in naar tussenopslag
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-allin
+          path: |
+            mame_libretro.so
+            mame_libretro_trimui.zip
+
+  build-gnw:
+    needs: check-and-sync
+    if: needs.check-and-sync.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installeer build-dependencies en ccache
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            build-essential ccache git python3 zip
+
+      - name: Installeer Zig (GLIBC 2.28)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Haal broncode op
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Herstel ccache (Game & Watch)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: mame-gnw-arm64-${{ github.sha }}
+          restore-keys: |
+            mame-gnw-arm64-
+
+      - name: Maak compiler wrappers
+        run: |
+          ccache -M 2G
+          ccache -z
+          mkdir -p ~/bin
+          printf '#!/bin/sh\nexec ccache zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 "$@"\n' > ~/bin/aarch64-cc
+          printf '#!/bin/sh\nexec ccache zig c++ -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 "$@"\n' > ~/bin/aarch64-cxx
+          printf '#!/bin/sh\nexec zig ar "$@"\n' > ~/bin/aarch64-ar
+          chmod +x ~/bin/aarch64-cc ~/bin/aarch64-cxx ~/bin/aarch64-ar
+          echo "$HOME/bin" >> $GITHUB_PATH
+
+      - name: Compileer Game & Watch core
+        run: |
+          unset ANDROID_NDK_HOME ANDROID_HOME ANDROID_SDK_ROOT
+          make -f Makefile.libretro \
+            platform=unix \
+            LIBRETRO_CPU=arm64 \
+            PTR64=1 \
+            CROSS_BUILD=1 \
+            SUBTARGET=gameandwatch \
+            SOURCES=handheld/hh_sm510.cpp \
+            PYTHON_EXECUTABLE=python3 \
+            OVERRIDE_CC=aarch64-cc \
+            OVERRIDE_CXX=aarch64-cxx \
+            OVERRIDE_LD=aarch64-cxx \
+            AR=aarch64-ar \
+            GCC_VERSION=13.0.0 \
+            -j$(nproc)
+          zip -j gameandwatch_libretro_trimui.zip gameandwatch_libretro.so
+
+      - name: Upload Game & Watch naar tussenopslag
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-gnw
+          path: |
+            gameandwatch_libretro.so
+            gameandwatch_libretro_trimui.zip
+  release:
+    needs: [build-all-in, build-gnw]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verzamel beide gebouwde cores
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release-files
+          merge-multiple: true
+
+      - name: Publiceer blijvende GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: MAME Trimui Smart Pro S Cores (Build #${{ github.run_number }})
+          body: |
+            Automatisch gecompileerde MAME Libretro cores voor Trimui Smart Pro S (ARM64 / Cortex-A55 / GLIBC 2.28).
+            - **All-in Core:** `mame_libretro.so`
+            - **Game & Watch Core:** `mamegameandwatch_libretro.so`
+            - **Commit:** `${{ github.sha }}`
+          files: ./release-files/*
